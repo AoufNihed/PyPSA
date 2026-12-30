@@ -197,11 +197,15 @@ def _unit_outage_flows(
     """
     branches_i = sub_network.branches_i()
     outages = sub_network._unit_outages_i(unit_outages)
-    if outages.empty or branches_i.empty:
+    if outages.empty or (branches_i.empty and not limit_response):
         return
 
-    UODF = sub_network.calculate_UODF(outages, slack_weights)
-    _, response = sub_network._unit_outage_injections(outages, slack_weights)
+    # A single bus has no branch flows, but its generators still have limits.
+    UODF = (
+        None if branches_i.empty else sub_network.calculate_UODF(outages, slack_weights)
+    )
+    if limit_response:
+        _, response = sub_network._unit_outage_injections(outages, slack_weights)
 
     for c_outage in outages.unique(0):
         c_outage_ = c_outage + "-outage"
@@ -209,10 +213,11 @@ def _unit_outage_flows(
         dispatch = m.variables[c_outage + "-p"].sel(name=c_outages, **selection)
         dispatch = dispatch.rename({"name": c_outage_})
 
-        for c_affected in branches_i.unique(0):
-            uodf = UODF.loc[c_affected, c_outage]
-            uodf = xr.DataArray(uodf, dims=[c_affected, c_outage_])
-            yield c_outage_, c_affected, "s", dispatch * uodf
+        if UODF is not None:
+            for c_affected in branches_i.unique(0):
+                uodf = UODF.loc[c_affected, c_outage]
+                uodf = xr.DataArray(uodf, dims=[c_affected, c_outage_])
+                yield c_outage_, c_affected, "s", dispatch * uodf
 
         if limit_response:
             factor = xr.DataArray(response[c_outage], dims=["Generator", c_outage_])
@@ -247,16 +252,38 @@ def _add_security_constraints(
 
     """
     for c_outage_, c_affected, attr, added_flow in added_flows:
-        for (bound, sign), kind in product(
-            (("lower", ">="), ("upper", "<=")), ("fix", "ext")
-        ):
-            constraint = f"{c_affected}-{kind}-{attr}-{bound}"
+        # Reuse the original dispatch inequalities, keeping the commitment
+        # decision fixed. This includes both the capacity and status bounds.
+        bounds = [
+            (f"{c_affected}-{kind}-{attr}-{bound}", sign)
+            for (bound, sign), kind in product(
+                (("lower", ">="), ("upper", "<=")), ("fix", "ext")
+            )
+        ]
+        if c_affected == "Generator":
+            bounds.extend(
+                (f"Generator-com-{key}", ">=" if "lower" in key else "<=")
+                for key in (
+                    "p-lower",
+                    "p-upper",
+                    "mod-p-lower",
+                    "mod-p-upper",
+                    "ext-p-lower",
+                    "ext-p-lower-nonneg",
+                    "ext-p-lower-semi-continuous",
+                    "ext-p-upper-bigM",
+                    "ext-p-upper-cap",
+                )
+            )
+        for constraint, sign in bounds:
             if constraint not in m.constraints:
                 continue
 
             con = m.constraints[constraint]
 
             idx = con.lhs.indexes["name"].intersection(added_flow.indexes[c_affected])
+            if idx.empty:
+                continue
             con_selection = {"name": idx, **selection}
 
             added_flow_aligned = added_flow.sel({c_affected: idx}).rename(
@@ -309,8 +336,13 @@ def _unit_slack_weights(
                 "generators. Pass a weight per generator instead."
             )
             raise ValueError(msg)
-        return generators.p_nom
-    return pd.Series(slack_weights, dtype=float)
+        weights = generators.p_nom
+    else:
+        weights = pd.Series(slack_weights, dtype=float)
+    if not np.isfinite(weights).all() or not weights.index.is_unique:
+        msg = "Supply finite slack weights with unique generator names."
+        raise ValueError(msg)
+    return weights
 
 
 def _check_link_outages(n: Network, links: pd.Index) -> None:
@@ -319,9 +351,16 @@ def _check_link_outages(n: Network, links: pd.Index) -> None:
     ports = [c for c in static.columns if c.startswith("bus") and c[3:] not in "01"]
     multiport = static.loc[links, ports].ne("").any(axis=1)
     varying = links.intersection(n.c.links.dynamic.efficiency.columns)
-    if unsupported := set(links[multiport]) | set(varying):
+    delayed = links[static.loc[links, "delay"].ne(0)]
+    segmented = n.c.links.piecewise["efficiency"].columns.get_level_values("name")
+    if (
+        unsupported := set(links[multiport])
+        | set(varying)
+        | set(delayed)
+        | set(links.intersection(segmented))
+    ):
         msg = (
-            "Outages are not supported for links with more than two buses or "
+            "Outages are not supported for links with more than two buses, delays, piecewise or "
             f"a time-varying efficiency: {unsupported}"
         )
         raise ValueError(msg)
@@ -734,7 +773,9 @@ class OptimizationAbstractMixin(OptimizationAbstractMGAMixin):
             to contain the component names, the second the assets. After the
             outage of a generator or a link, the generators of each affected
             sub-network balance the lost power in shares given by
-            `slack_weights`. Links need two buses and a constant efficiency.
+            `slack_weights`. Capacity-based weights and link efficiencies are
+            evaluated separately in each scenario. Links need two buses and
+            a constant efficiency within each scenario.
         slack_weights : str, pandas.Series or dict, optional
             Weight of each generator in balancing the power of a lost
             generator or link, required for their outages. Either "p_nom" or a
@@ -742,7 +783,7 @@ class OptimizationAbstractMixin(OptimizationAbstractMGAMixin):
         limit_response : bool, default False
             Whether the generators that balance the lost power must stay
             within their dispatch limits after the outage. Committable
-            generators are not limited.
+            generators respond with their scheduled on/off status held fixed.
         **kwargs:
             Keyword argument used by `linopy.Model.solve`, such as `solver_name`,
             `problem_fn` or solver options directly passed to the solver.
@@ -783,7 +824,8 @@ class OptimizationAbstractMixin(OptimizationAbstractMGAMixin):
             msg = f"The following passive branches are not in the network: {diff}"
             raise ValueError(msg)
 
-        if not len(all_passive_branches):
+        check_response = limit_response and not unit_outages.empty
+        if all_passive_branches.empty and not check_response:
             return n.optimize(
                 snapshots,
                 multi_investment_periods=multi_investment_periods,
@@ -803,10 +845,17 @@ class OptimizationAbstractMixin(OptimizationAbstractMGAMixin):
             )
             raise ValueError(msg)
 
-        n_topology = n.get_scenario(n.scenarios[0]) if n.has_scenarios else n
-        weights = pd.Series(dtype=float)
+        # Branch factors share a topology. Unit response can depend on the
+        # scenario's generator capacities and link efficiencies.
+        split = n.has_scenarios and not unit_outages.empty
+        cases: list[tuple[Network, pd.Index | None]]
+        if split:
+            cases = [(n.get_scenario(s), pd.Index([s])) for s in n.scenarios]
+        else:
+            topology = n.get_scenario(n.scenarios[0]) if n.has_scenarios else n
+            cases = [(topology, None)]
+
         if len(unit_outages):
-            weights = _unit_slack_weights(n_topology, slack_weights)
             active = {c: n.c[c]._active_names(periods) for c in unit_outages.unique(0)}
             if diff := {(c, name) for c, name in unit_outages if name not in active[c]}:
                 msg = (
@@ -816,7 +865,8 @@ class OptimizationAbstractMixin(OptimizationAbstractMGAMixin):
                 raise ValueError(msg)
             if "Link" in unit_outages.unique(0):
                 links = unit_outages.get_loc_level("Link")[1]
-                _check_link_outages(n_topology, links)
+                for topology, _ in cases:
+                    _check_link_outages(topology, links)
 
         m = n.optimize.create_model(
             snapshots=snapshots,
@@ -825,37 +875,49 @@ class OptimizationAbstractMixin(OptimizationAbstractMGAMixin):
             **model_kwargs,
         )
 
-        for period, period_sns in n.optimize._window.iter_periods():
-            if period is None:
-                if n.has_scenarios:
-                    n_topology.determine_network_topology()
-                selection, suffix = {}, ""
-            else:
-                n_topology.determine_network_topology(
-                    investment_period=period, skip_isolated_buses=True
+        for n_topology, scenario in cases:
+            weights = (
+                _unit_slack_weights(n_topology, slack_weights)
+                if len(unit_outages)
+                else pd.Series(dtype=float)
+            )
+            for period, period_sns in n.optimize._window.iter_periods():
+                if period is None:
+                    # The topology used for cycle constraints omits single-bus islands.
+                    if n.has_scenarios or check_response:
+                        n_topology.determine_network_topology()
+                    selection, suffix = {}, ""
+                else:
+                    n_topology.determine_network_topology(
+                        investment_period=period, skip_isolated_buses=not check_response
+                    )
+                    selection, suffix = {"snapshot": period_sns}, f"-period-{period}"
+                if scenario is not None:
+                    selection["scenario"] = scenario
+                    suffix += f"-scenario-{scenario[0]}"
+                active = {
+                    c: n_topology.c[c]._active_names(period)
+                    for c in ("Generator", *unit_outages.unique(0))
+                }
+                units = unit_outages[[name in active[c] for c, name in unit_outages]]
+                period_weights = weights.where(
+                    weights.index.isin(active["Generator"]), 0.0
                 )
-                selection, suffix = {"snapshot": period_sns}, f"-period-{period}"
-            active = {
-                c: n_topology.c[c]._active_names(period)
-                for c in ("Generator", *unit_outages.unique(0))
-            }
-            units = unit_outages[[name in active[c] for c, name in unit_outages]]
-            period_weights = weights.where(weights.index.isin(active["Generator"]), 0.0)
-            for sub_network in n_topology.c.sub_networks.static.obj:
-                added_flows = chain(
-                    _branch_outage_flows(m, sub_network, branches, selection),
-                    _unit_outage_flows(
-                        m,
-                        sub_network,
-                        units,
-                        period_weights,
-                        selection,
-                        limit_response=limit_response,
-                    ),
-                )
-                _add_security_constraints(
-                    m, sub_network, added_flows, selection, suffix
-                )
+                for sub_network in n_topology.c.sub_networks.static.obj:
+                    added_flows = chain(
+                        _branch_outage_flows(m, sub_network, branches, selection),
+                        _unit_outage_flows(
+                            m,
+                            sub_network,
+                            units,
+                            period_weights,
+                            selection,
+                            limit_response=limit_response,
+                        ),
+                    )
+                    _add_security_constraints(
+                        m, sub_network, added_flows, selection, suffix
+                    )
 
         return n.optimize.solve_model(**kwargs)
 

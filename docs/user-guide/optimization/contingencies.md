@@ -100,7 +100,9 @@ $$|p_b + UODF_{bu} g_u| \leq |P_b|$$
 A link takes its dispatch from its first bus and delivers it, times its
 efficiency, to its second bus. Its outage removes both injections, and the
 generators of each affected sub-network balance the difference in the same
-shares. Links need two buses and a constant efficiency.
+shares. Links need two buses and a constant efficiency within each scenario. The
+response shares derived from nominal capacity and the link efficiency are
+evaluated separately in each scenario.
 
 The factors are available from
 [`sub_network.calculate_UODF()`][pypsa.SubNetwork.calculate_UODF]. The
@@ -110,7 +112,9 @@ without a weight do not respond.
 By default, the fixed shares do not check whether the generators have the spare
 capacity to balance the lost power. With `limit_response=True`, the dispatch of
 each responding generator must also stay within its limits after every outage.
-Committable generators are not limited.
+This includes single-bus islands. Committable generators retain their scheduled
+commitment after the outage. Use finite weights and exclude artificial load
+shedding generators from the response.
 
 The flows after such outages for a given dispatch are returned by
 [`n.lpf_contingency()`][pypsa.Network.lpf_contingency] with the keyword
