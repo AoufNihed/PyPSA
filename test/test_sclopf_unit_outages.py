@@ -283,6 +283,55 @@ def test_limit_response_keeps_generators_within_capacity():
     assert worst_dispatch_after_outage(solve(True)) <= 110.0 + 1e-6
 
 
+@pytest.mark.parametrize(
+    ("capacity", "limit_response", "expected"),
+    [(40, False, "optimal"), (40, True, "infeasible"), (60, True, "optimal")],
+)
+def test_limit_response_without_branches(capacity, limit_response, expected):
+    n = pypsa.Network()
+    n.add("Bus", "bus")
+    n.add("Load", "load", bus="bus", p_set=60)
+    n.add("Generator", "main", bus="bus", p_nom=100, marginal_cost=1)
+    n.add("Generator", "backup", bus="bus", p_nom=capacity, marginal_cost=10)
+
+    # The backup alone must supply the entire load after the main unit trips.
+    _, condition = n.optimize.optimize_security_constrained(
+        outages=pd.MultiIndex.from_tuples([("Generator", "main")]),
+        slack_weights="p_nom",
+        limit_response=limit_response,
+    )
+    assert condition == expected
+
+
+@pytest.mark.parametrize("multi_period", [False, True])
+def test_limit_response_on_isolated_bus(multi_period):
+    n = triangle()
+    n.add("Bus", "island")
+    n.add("Load", "load", bus="island", p_set=100)
+    n.add(
+        "Generator",
+        ["A", "B", "C"],
+        bus="island",
+        p_nom=[100, 30, 100],
+        marginal_cost=[1, 10, 20],
+    )
+    if multi_period:
+        n.set_investment_periods([2020, 2030])
+
+    status, _ = n.optimize.optimize_security_constrained(
+        outages=pd.MultiIndex.from_tuples([("Generator", "A")]),
+        slack_weights={"B": 1, "C": 1},
+        limit_response=True,
+        multi_investment_periods=multi_period,
+    )
+    assert status == "ok"
+    # B replaces half of A and can supply at most 30 MW.
+    p = n.c.generators.dynamic.p
+    np.testing.assert_allclose(p["A"], 60)
+    np.testing.assert_allclose(p["B"], 0, atol=1e-6)
+    np.testing.assert_allclose(p["C"], 40)
+
+
 def test_lpf_contingency_with_unit_outages():
     n = two_areas()
     n.set_snapshots([0])
@@ -314,3 +363,128 @@ def test_lpf_contingency_with_unit_outages():
 
     with pytest.raises(ValueError, match="require `slack_weights`"):
         n.lpf_contingency(0, unit_outages=units)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("wire", [False, True])
+@pytest.mark.parametrize("event", ["Generator", "Link"])
+def test_unit_outages_per_scenario(reverse, wire, event):
+    n = pypsa.Network()
+    n.add("Bus", "a")
+    if wire:
+        n.add("Bus", "end")
+        n.add("Line", "line", bus0="a", bus1="end", x=1, s_nom=200)
+    if event == "Link":
+        n.add("Bus", "b")
+        n.add("Link", "trip", bus0="end" if wire else "a", bus1="b", p_nom=100)
+        n.add(
+            "Generator",
+            ["A", "B"],
+            bus=["a", "b"],
+            p_nom=[100, 58],
+            marginal_cost=[1, 10],
+        )
+        n.add("Load", "d", bus="b", p_set=57.0)
+    else:
+        n.add(
+            "Generator",
+            ["trip", "B", "C"],
+            bus="a",
+            p_nom=[100, 20, 80],
+            marginal_cost=[1, 10, 20],
+        )
+        n.add("Load", "d", bus="end" if wire else "a", p_set=60)
+    n.set_scenarios({"high": 0.5, "low": 0.5} if reverse else {"low": 0.5, "high": 0.5})
+    if event == "Link":
+        n.c.links.static.loc[("low", "trip"), "efficiency"] = 0.95
+        n.c.links.static.loc[("high", "trip"), "efficiency"] = 0.98
+        n.c.loads.static.loc[("high", "d"), "p_set"] = 58.8
+    else:
+        n.c.generators.static.loc[("high", "B"), "p_nom"] = 60
+        n.c.generators.static.loc[("high", "C"), "p_nom"] = 40
+    _, term = n.optimize.optimize_security_constrained(
+        outages=pd.MultiIndex.from_tuples([(event, "trip")]),
+        slack_weights="p_nom",
+        limit_response=True,
+    )
+    if event == "Link":
+        # The receiving area has only 58 MW after the link trips.
+        assert term == "infeasible"
+    else:
+        assert term == "optimal"
+        assert n.objective == pytest.approx(60)
+
+
+@pytest.mark.parametrize(
+    ("capacity", "expected"), [(40, "infeasible"), (60, "optimal")]
+)
+def test_commitment_held_during_outage(capacity, expected):
+    n = pypsa.Network()
+    n.add("Bus", "x")
+    n.add("Load", "d", bus="x", p_set=60)
+    n.add("Generator", "main", bus="x", p_nom=100, marginal_cost=1)
+    n.add(
+        "Generator",
+        "spare",
+        bus="x",
+        p_nom=capacity,
+        marginal_cost=10,
+        committable=True,
+        stand_by_cost=1,
+    )
+    _, term = n.optimize.optimize_security_constrained(
+        outages=pd.MultiIndex.from_tuples([("Generator", "main")]),
+        slack_weights="p_nom",
+        limit_response=True,
+    )
+    assert term == expected
+    if term == "optimal":
+        assert n.c.generators.dynamic.status["spare"].iloc[0] == pytest.approx(1)
+
+
+@pytest.mark.parametrize(("module", "built"), [(0, 60), (25, 75)])
+def test_committable_investment_for_unit_outage(module, built):
+    n = pypsa.Network()
+    n.add("Bus", "x")
+    n.add("Load", "d", bus="x", p_set=60)
+    n.add("Generator", "main", bus="x", p_nom=100, marginal_cost=1)
+    n.add(
+        "Generator",
+        "backup",
+        bus="x",
+        committable=True,
+        p_nom_extendable=True,
+        p_nom_max=100,
+        p_nom_mod=module,
+        build_mode="modular" if module else "continuous",
+        capital_cost=1,
+        marginal_cost=10,
+    )
+    _, term = n.optimize.optimize_security_constrained(
+        outages=pd.MultiIndex.from_tuples([("Generator", "main")]),
+        slack_weights={"backup": 1},
+        limit_response=True,
+    )
+    assert term == "optimal"
+    assert n.c.generators.static.at["backup", "p_nom_opt"] == pytest.approx(built)
+    assert n.c.generators.dynamic.p.at["now", "main"] == pytest.approx(60)
+
+
+def test_delayed_link_outage():
+    n = two_areas()
+    n.c.links.static.at["between", "delay"] = 1
+    with pytest.raises(ValueError, match="delays"):
+        n.optimize.optimize_security_constrained(
+            outages=pd.MultiIndex.from_tuples([("Link", "between")]),
+            slack_weights="p_nom",
+            limit_response=True,
+        )
+
+
+@pytest.mark.parametrize("bad_weight", [np.nan, np.inf])
+def test_invalid_response_weight(bad_weight):
+    n = triangle()
+    with pytest.raises(ValueError, match="finite"):
+        n.optimize.optimize_security_constrained(
+            outages=UNIT_OUTAGES, slack_weights={"G1": bad_weight}, limit_response=True
+        )
